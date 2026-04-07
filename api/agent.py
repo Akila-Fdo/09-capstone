@@ -40,12 +40,11 @@ llm = ChatOpenAI(
 
 prompt = ChatPromptTemplate.from_messages([
     ("system", (
-        "You're a helpful assistant. Interpret user input as natural language, "
-        "not as a function or code call. Use tools only when needed for math, "
-        "search, or other external information. For greetings or simple chat "
-        "(for example: hello, hi, thanks), respond normally and do not invent "
-        "tool/function errors. If you have enough information, provide a concise "
-        "final response."
+        "You're a helpful assistant. You have access to tools to help answer questions. "
+        "ALWAYS use a tool to generate your response. If a question requires search or math, "
+        "use the appropriate tool (serpapi, add, multiply, etc). For chat, greetings, or direct "
+        "responses, use the 'respond' tool. After getting results from any tool (except respond), "
+        "use the final_answer tool to provide your complete response."
     )),
     MessagesPlaceholder(variable_name="chat_history"),
     ("human", "{input}"),
@@ -92,6 +91,11 @@ async def subtract(x: float, y: float) -> float:
     return y - x
 
 @tool
+async def respond(text: str) -> str:
+    """Use this tool to respond directly to the user without calling other tools."""
+    return text
+
+@tool
 async def serpapi(query: str) -> list[Article]:
     """Use this tool to search the web."""
     params = {
@@ -112,7 +116,7 @@ async def final_answer(answer: str, tools_used: list[str]) -> dict[str, str | li
     """Use this tool to provide a final answer to the user."""
     return {"answer": answer, "tools_used": tools_used}
 
-tools = [add, subtract, multiply, exponentiate, final_answer, serpapi]
+tools = [add, subtract, multiply, exponentiate, respond, final_answer, serpapi]
 # note when we have sync tools we use tool.func, when async we use tool.coroutine
 name2tool = {tool.name: tool.coroutine for tool in tools}
 
@@ -161,6 +165,10 @@ def get_final_answer_call(tool_calls: list[AIMessage]) -> tuple[str | None, dict
         tool_call_data = tool_call.tool_calls[0]
         if tool_call_data["name"] == "final_answer":
             return tool_call_data["args"]["answer"], tool_call_data
+        elif tool_call_data["name"] == "respond":
+            # respond tool is used for direct replies
+            answer = tool_call_data["args"]["text"]
+            return answer, {"args": {"answer": answer, "tools_used": ["respond"]}}
     return None, None
 
 # Agent Executor
@@ -175,7 +183,7 @@ class CustomAgentExecutor:
                 "agent_scratchpad": lambda x: x.get("agent_scratchpad", [])
             }
             | prompt
-            | llm.bind_tools(tools, tool_choice="auto")
+            | llm.bind_tools(tools, tool_choice="required")
         )
 
     async def _stream_tool_calls(
@@ -231,16 +239,22 @@ class CustomAgentExecutor:
                 agent_scratchpad=agent_scratchpad,
             )
 
-            # Some providers may stream text without tool calls. Treat that as a fallback final answer.
-            if not tool_calls and fallback_text:
-                final_answer = fallback_text
-                final_answer_call = {
-                    "args": {
-                        "answer": final_answer,
-                        "tools_used": [],
-                    }
-                }
-                break
+            # If no tool calls were made (shouldn't happen with tool_choice="required"),
+            # and we have fallback text, continue to next iteration to give model another chance
+            if not tool_calls:
+                count += 1
+                if count >= self.max_iterations:
+                    # Last resort: if we hit max iterations with no tools, use fallback text
+                    if fallback_text:
+                        final_answer = fallback_text
+                        final_answer_call = {
+                            "args": {
+                                "answer": final_answer,
+                                "tools_used": [],
+                            }
+                        }
+                    break
+                continue
 
             # gather tool execution coroutines
             tool_obs = await asyncio.gather(
