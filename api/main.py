@@ -1,6 +1,7 @@
 import asyncio
+import json
 
-from agent import QueueCallbackHandler, agent_executor
+from .agent import QueueCallbackHandler, agent_executor
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,7 +22,6 @@ async def token_generator(content: str, streamer: QueueCallbackHandler):
     task = asyncio.create_task(agent_executor.invoke(
         input=content,
         streamer=streamer,
-        verbose=True  # set to True to see verbose output in console
     ))
     # initialize various components to stream
     async for token in streamer:
@@ -39,7 +39,12 @@ async def token_generator(content: str, streamer: QueueCallbackHandler):
         except Exception as e:
             print(f"Error streaming token: {e}")
             continue
-    await task
+    result = await task
+
+    # If the model didn't emit a streamed final_answer tool call, provide a final step explicitly.
+    if not streamer.final_answer_seen:
+        payload = json.dumps(result)
+        yield f"<step><step_name>final_answer</step_name>{payload}</step>"
 
 # invoke function
 @app.post("/invoke")

@@ -2,7 +2,8 @@ import asyncio
 import aiohttp
 import os
 
-from langchain.callbacks.base import AsyncCallbackHandler
+from dotenv import load_dotenv
+from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import ConfigurableField
@@ -11,16 +12,24 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, SecretStr
 
 
+load_dotenv()
+os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
+os.environ.setdefault("LANGCHAIN_ENDPOINT", "https://api.smith.langchain.com")
+os.environ.setdefault("LANGCHAIN_PROJECT", "langchain-course-capstone-project")
+
+
 # Constants and Configuration
-OPENAI_API_KEY = SecretStr(os.environ["OPENAI_API_KEY"])
+MODEL_NAME = "meta-llama/llama-3.1-8b-instruct"
+OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
 SERPAPI_API_KEY = SecretStr(os.environ["SERPAPI_API_KEY"])
 
 # LLM and Prompt Setup
 llm = ChatOpenAI(
-    model="gpt-4o-mini",
+    model=MODEL_NAME,
     temperature=0.0,
     streaming=True,
-    api_key=OPENAI_API_KEY
+    openai_api_key=OPENROUTER_API_KEY,
+    openai_api_base="https://openrouter.ai/api/v1",
 ).configurable_fields(
     callbacks=ConfigurableField(
         id="callbacks",
@@ -31,12 +40,12 @@ llm = ChatOpenAI(
 
 prompt = ChatPromptTemplate.from_messages([
     ("system", (
-        "You're a helpful assistant. When answering a user's question "
-        "you should first use one of the tools provided. After using a "
-        "tool the tool output will be provided back to you. When you have "
-        "all the information you need, you MUST use the final_answer tool "
-        "to provide a final answer to the user. Use tools to answer the "
-        "user's CURRENT question, not previous questions."
+        "You're a helpful assistant. Interpret user input as natural language, "
+        "not as a function or code call. Use tools only when needed for math, "
+        "search, or other external information. For greetings or simple chat "
+        "(for example: hello, hi, thanks), respond normally and do not invent "
+        "tool/function errors. If you have enough information, provide a concise "
+        "final response."
     )),
     MessagesPlaceholder(variable_name="chat_history"),
     ("human", "{input}"),
@@ -146,6 +155,14 @@ async def execute_tool(tool_call: AIMessage) -> ToolMessage:
         tool_call_id=tool_call.tool_calls[0]["id"]
     )
 
+
+def get_final_answer_call(tool_calls: list[AIMessage]) -> tuple[str | None, dict | None]:
+    for tool_call in tool_calls:
+        tool_call_data = tool_call.tool_calls[0]
+        if tool_call_data["name"] == "final_answer":
+            return tool_call_data["args"]["answer"], tool_call_data
+    return None, None
+
 # Agent Executor
 class CustomAgentExecutor:
     def __init__(self, max_iterations: int = 3):
@@ -158,73 +175,90 @@ class CustomAgentExecutor:
                 "agent_scratchpad": lambda x: x.get("agent_scratchpad", [])
             }
             | prompt
-            | llm.bind_tools(tools, tool_choice="any")
+            | llm.bind_tools(tools, tool_choice="auto")
         )
 
-    async def invoke(self, input: str, streamer: QueueCallbackHandler, verbose: bool = False) -> dict:
+    async def _stream_tool_calls(
+        self,
+        query: str,
+        streamer: QueueCallbackHandler,
+        agent_scratchpad: list[AIMessage | ToolMessage],
+    ) -> tuple[list[AIMessage], str]:
+        response = self.agent.with_config(callbacks=[streamer])
+        outputs: list[AIMessage] = []
+        plain_text_chunks: list[str] = []
+
+        async for token in response.astream(
+            {
+                "input": query,
+                "chat_history": self.chat_history,
+                "agent_scratchpad": agent_scratchpad,
+            }
+        ):
+            tool_calls = token.additional_kwargs.get("tool_calls")
+            if not tool_calls:
+                if token.content:
+                    plain_text_chunks.append(str(token.content))
+                continue
+
+            if tool_calls[0]["id"]:
+                outputs.append(token)
+            elif outputs:
+                outputs[-1] += token
+
+        return [
+            AIMessage(
+                content=message.content,
+                tool_calls=message.tool_calls,
+                tool_call_id=message.tool_calls[0]["id"],
+            )
+            for message in outputs
+        ], "".join(plain_text_chunks).strip()
+
+    async def invoke(self, input: str, streamer: QueueCallbackHandler) -> dict[str, str | list[str]]:
         # invoke the agent but we do this iteratively in a loop until
         # reaching a final answer
         count = 0
         final_answer: str | None = None
+        final_answer_call: dict | None = None
         agent_scratchpad: list[AIMessage | ToolMessage] = []
-        # streaming function
-        async def stream(query: str) -> list[AIMessage]:
-            response = self.agent.with_config(
-                callbacks=[streamer]
-            )
-            # we initialize the output dictionary that we will be populating with
-            # our streamed output
-            outputs = []
-            # now we begin streaming
-            async for token in response.astream({
-                "input": query,
-                "chat_history": self.chat_history,
-                "agent_scratchpad": agent_scratchpad
-            }):
-                tool_calls = token.additional_kwargs.get("tool_calls")
-                if tool_calls:
-                    # first check if we have a tool call id - this indicates a new tool
-                    if tool_calls[0]["id"]:
-                        outputs.append(token)
-                    else:
-                        outputs[-1] += token
-                else:
-                    pass
-            return [
-                AIMessage(
-                    content=x.content,
-                    tool_calls=x.tool_calls,
-                    tool_call_id=x.tool_calls[0]["id"]
-                ) for x in outputs
-            ]
 
         while count < self.max_iterations:
             # invoke a step for the agent to generate a tool call
-            tool_calls = await stream(query=input)
+            tool_calls, fallback_text = await self._stream_tool_calls(
+                query=input,
+                streamer=streamer,
+                agent_scratchpad=agent_scratchpad,
+            )
+
+            # Some providers may stream text without tool calls. Treat that as a fallback final answer.
+            if not tool_calls and fallback_text:
+                final_answer = fallback_text
+                final_answer_call = {
+                    "args": {
+                        "answer": final_answer,
+                        "tools_used": [],
+                    }
+                }
+                break
+
             # gather tool execution coroutines
             tool_obs = await asyncio.gather(
                 *[execute_tool(tool_call) for tool_call in tool_calls]
             )
             # append tool calls and tool observations to the scratchpad in order
-            id2tool_obs = {tool_call.tool_call_id: tool_obs for tool_call, tool_obs in zip(tool_calls, tool_obs)}
-            for tool_call in tool_calls:
+            for tool_call, tool_output in zip(tool_calls, tool_obs):
                 agent_scratchpad.extend([
                     tool_call,
-                    id2tool_obs[tool_call.tool_call_id]
+                    tool_output,
                 ])
-            
+
             count += 1
             # if the tool call is the final answer tool, we stop
-            found_final_answer = False
-            for tool_call in tool_calls:
-                if tool_call.tool_calls[0]["name"] == "final_answer":
-                    final_answer_call = tool_call.tool_calls[0]
-                    final_answer = final_answer_call["args"]["answer"]
-                    found_final_answer = True
-                    break
+            final_answer, final_answer_call = get_final_answer_call(tool_calls)
             
             # Only break the loop if we found a final answer
-            if found_final_answer:
+            if final_answer is not None:
                 break
             
         # add the final output to the chat history, we only add the "answer" field
@@ -232,8 +266,18 @@ class CustomAgentExecutor:
             HumanMessage(content=input),
             AIMessage(content=final_answer if final_answer else "No answer found")
         ])
-        # return the final answer in dict form
-        return final_answer_call if final_answer else {"answer": "No answer found", "tools_used": []}
+
+        # Ensure streaming terminates even when no explicit final_answer tool call was emitted.
+        if not streamer.final_answer_seen:
+            streamer.queue.put_nowait("<<DONE>>")
+
+        if final_answer_call and "args" in final_answer_call:
+            return {
+                "answer": final_answer_call["args"].get("answer", "No answer found"),
+                "tools_used": final_answer_call["args"].get("tools_used", []),
+            }
+
+        return {"answer": "No answer found", "tools_used": []}
 
 # Initialize agent executor
 agent_executor = CustomAgentExecutor()  
